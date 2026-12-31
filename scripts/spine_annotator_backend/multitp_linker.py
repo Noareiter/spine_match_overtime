@@ -12,8 +12,10 @@ multi-timepoint spine viewer (later phases).
 
 from __future__ import annotations
 
+import functools
 import json
 import re
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -64,6 +66,22 @@ class _MtpState:
 
 
 _STATE = _MtpState()
+_STATE_LOCK = threading.RLock()
+
+
+def _serialized(fn):
+    """Run routes that change the shared _STATE one at a time.
+
+    FastAPI runs each request in its own thread; two overlapping FOV loads used
+    to mix their files and save one FOV's spines into the other's catalog.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _STATE_LOCK:
+            return fn(*args, **kwargs)
+
+    return wrapper
 
 
 # --------------------------------------------------------------------------- #
@@ -295,6 +313,7 @@ def _sync_spine_catalog(respan: Path, fov: int, *, animal_id: str) -> str:
 
 
 @router.post("/configure", response_model=StateResponse)
+@_serialized
 def configure(req: ConfigureRequest) -> StateResponse:
     try:
         if not req.timepoints:
@@ -399,6 +418,7 @@ def fov_preview(req: FovPreviewRequest) -> FovPreviewResponse:
 
 
 @router.post("/link", response_model=StateResponse)
+@_serialized
 def create_link(req: LinkRequest) -> StateResponse:
     try:
         members: Dict[str, List[str]] = {}
@@ -422,12 +442,14 @@ def create_link(req: LinkRequest) -> StateResponse:
 
 
 @router.delete("/link/{link_id}", response_model=StateResponse)
+@_serialized
 def delete_link(link_id: str) -> StateResponse:
     _STATE.links = [l for l in _STATE.links if str(l.get("link_id")) != str(link_id)]
     return _state_response()
 
 
 @router.delete("/links", response_model=StateResponse)
+@_serialized
 def clear_links() -> StateResponse:
     _STATE.links = []
     _STATE.link_counter = 0
@@ -435,6 +457,7 @@ def clear_links() -> StateResponse:
 
 
 @router.post("/ignore-dendrite", response_model=StateResponse)
+@_serialized
 def ignore_dendrite(req: IgnoreDendriteRequest) -> StateResponse:
     """Ignore every spine on this dendrite at this timepoint: excluded from
     any match candidacy and listed in the merged excluded_spines.csv."""
@@ -458,6 +481,7 @@ def ignore_dendrite(req: IgnoreDendriteRequest) -> StateResponse:
 
 
 @router.delete("/ignore-dendrite/{timepoint}/{dendrite_id}", response_model=StateResponse)
+@_serialized
 def unignore_dendrite(timepoint: str, dendrite_id: str) -> StateResponse:
     try:
         respan, fov = _respan_and_fov()
@@ -472,6 +496,7 @@ def unignore_dendrite(timepoint: str, dendrite_id: str) -> StateResponse:
 
 
 @router.post("/save", response_model=SaveResponse)
+@_serialized
 def save_links() -> SaveResponse:
     try:
         if not _STATE.links:
@@ -498,6 +523,7 @@ def save_links() -> SaveResponse:
 
 
 @router.post("/load-saved", response_model=StateResponse)
+@_serialized
 def load_saved(req: LoadSavedRequest) -> StateResponse:
     try:
         data: Optional[dict] = None
@@ -541,6 +567,7 @@ def load_saved(req: LoadSavedRequest) -> StateResponse:
 
 
 @router.post("/load-from-animal", response_model=StateResponse)
+@_serialized
 def load_from_animal(fov: int = 1, timepoints: str = "") -> StateResponse:
     """Auto-configure timepoints from respan; optional comma-separated subset."""
     try:
@@ -596,6 +623,7 @@ def get_progress(fov: int = 1) -> dict:
 
 
 @router.post("/mark-visited")
+@_serialized
 def mark_visited(req: MarkVisitedRequest) -> dict:
     try:
         respan, fov = _respan_and_fov()
