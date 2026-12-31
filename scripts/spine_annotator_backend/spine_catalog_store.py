@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import csv
+import re
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
@@ -13,6 +15,11 @@ from . import baseline_adapter, dendrite_link_store
 
 CATALOG_FILENAME = "spine_catalog.csv"
 GLOBAL_PREFIX = "S_"
+
+_CSV_FOV_RE = re.compile(r"^fov(\d+)", re.IGNORECASE)
+
+# Both the dendrite linker and the spine viewer read and write the catalog.
+_CATALOG_LOCK = threading.RLock()
 
 CATALOG_COLUMNS = [
     "global_spine_id",
@@ -153,6 +160,7 @@ def build_catalog(
     (timepoint, local id) is still there at the same position (within
     _SAME_SPOT_PX); new or moved detections get fresh ids above every id ever
     used, so saved decisions never end up pointing at a different spine.
+    Rows of a timepoint whose CSV is not available now are kept as they were.
     """
     rows: List[dict] = []
     prev_by_key: Dict[Tuple[str, str], dict] = {}
@@ -196,7 +204,18 @@ def build_catalog(
                     "source_csv": str(csv_path),
                 }
             )
+    if previous is not None:
+        built = {row["timepoint"] for row in rows}
+        rows.extend(row for row in previous.rows if str(row["timepoint"]) not in built)
     return SpineCatalog.from_rows(rows, animal_id=animal_id, fov=fov)
+
+
+def _check_csvs_match_fov(fov: int, csv_by_tp: Dict[str, Path]) -> None:
+    """Refuse detection CSVs named for a different FOV than the catalog's."""
+    for tp, csv_path in csv_by_tp.items():
+        m = _CSV_FOV_RE.match(Path(csv_path).name)
+        if m and int(m.group(1)) != int(fov):
+            raise ValueError(f"{tp}: {Path(csv_path).name} does not belong to FOV {fov}; catalog not changed.")
 
 
 def save_catalog(respan: Path, fov: int, catalog: SpineCatalog) -> Path:
@@ -214,7 +233,7 @@ def load_catalog(respan: Path, fov: int) -> Optional[SpineCatalog]:
     path = catalog_path(respan, fov)
     if not path.is_file():
         return None
-    with path.open(newline="", encoding="utf-8-sig") as fh:
+    with _CATALOG_LOCK, path.open(newline="", encoding="utf-8-sig") as fh:
         rows = list(csv.DictReader(fh))
     if not rows:
         return None
@@ -259,19 +278,21 @@ def ensure_catalog(
     rebuild: bool = False,
 ) -> Tuple[SpineCatalog, Path, bool]:
     """Load or build catalog. Returns (catalog, path, created)."""
-    path = catalog_path(respan, fov)
-    existing = load_catalog(respan, fov)
-    if existing and not rebuild and not _catalog_stale(path, existing, timepoint_names, csv_by_tp):
-        return existing, path, False
-    catalog = build_catalog(
-        animal_id=animal_id,
-        fov=fov,
-        timepoint_names=timepoint_names,
-        csv_by_tp=csv_by_tp,
-        previous=existing,
-    )
-    path = save_catalog(respan, fov, catalog)
-    return catalog, path, True
+    _check_csvs_match_fov(fov, csv_by_tp)
+    with _CATALOG_LOCK:
+        path = catalog_path(respan, fov)
+        existing = load_catalog(respan, fov)
+        if existing and not rebuild and not _catalog_stale(path, existing, timepoint_names, csv_by_tp):
+            return existing, path, False
+        catalog = build_catalog(
+            animal_id=animal_id,
+            fov=fov,
+            timepoint_names=timepoint_names,
+            csv_by_tp=csv_by_tp,
+            previous=existing,
+        )
+        path = save_catalog(respan, fov, catalog)
+        return catalog, path, True
 
 
 def sync_catalog_for_fov(

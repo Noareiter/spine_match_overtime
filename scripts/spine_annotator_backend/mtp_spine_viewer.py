@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import copy
 import csv
+import functools
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -90,6 +92,22 @@ class _ViewerState:
 
 
 _STATE = _ViewerState()
+_STATE_LOCK = threading.RLock()
+
+
+def _serialized(fn):
+    """Run routes that change the shared _STATE one at a time.
+
+    FastAPI runs each request in its own thread; two overlapping FOV loads used
+    to mix their files and save one FOV's spines into the other's catalog.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _STATE_LOCK:
+            return fn(*args, **kwargs)
+
+    return wrapper
 
 
 # --------------------------------------------------------------------------- #
@@ -2055,6 +2073,7 @@ class UndoLastDecisionResponse(BaseModel):
 # Routes
 # --------------------------------------------------------------------------- #
 @router.post("/load", response_model=LoadResponse)
+@_serialized
 def load_from_animal(
     fov: int = 1,
     link_id: Optional[str] = None,
@@ -2332,6 +2351,7 @@ def get_queue(mode: str = "main") -> dict:
 
 
 @router.post("/queue-mode")
+@_serialized
 def set_queue_mode(req: QueueModeRequest) -> dict:
     # Cross-dendrite suggestions were removed (rules review 19/20): main only.
     _STATE.queue_mode = "main"
@@ -2344,6 +2364,7 @@ def set_queue_mode(req: QueueModeRequest) -> dict:
 
 
 @router.post("/select-spine", response_model=SelectSpineResponse)
+@_serialized
 def select_spine(req: SelectSpineRequest) -> SelectSpineResponse:
     try:
         _STATE.review_mode = REVIEW_MODE_LINEAGE
@@ -2560,6 +2581,7 @@ def _next_unresolved_index_in_current_phase() -> Optional[int]:
 
 
 @router.post("/jump-unresolved")
+@_serialized
 def jump_unresolved() -> dict:
     """Jump to the next thing needing a decision: an un-reviewed spine in the
     current phase, else the earliest QC phase (duplicates, then unreviewed
@@ -2602,6 +2624,7 @@ class AcceptSuggestionRequest(BaseModel):
 
 
 @router.post("/accept-suggestion", response_model=SelectSpineResponse)
+@_serialized
 def accept_suggestion(req: AcceptSuggestionRequest) -> SelectSpineResponse:
     """Confirm the algorithm's current candidate at this TP without a click.
 
@@ -2648,6 +2671,7 @@ def accept_suggestion(req: AcceptSuggestionRequest) -> SelectSpineResponse:
 
 
 @router.post("/focus", response_model=SelectSpineResponse)
+@_serialized
 def update_focus(req: FocusRequest) -> SelectSpineResponse:
     """Click-to-focus: update one timepoint focus and refresh zoom alignment."""
     try:
@@ -2749,6 +2773,7 @@ def render_panel(req: PanelRequest) -> PanelResponse:
 
 
 @router.post("/add-manual-spine", response_model=SelectSpineResponse)
+@_serialized
 def add_manual_spine_click(req: AddManualSpineRequest) -> SelectSpineResponse:
     """Place a new manual spine at click coordinates (saved on Next → lineage/registry)."""
     try:
@@ -2802,6 +2827,7 @@ def add_manual_spine_click(req: AddManualSpineRequest) -> SelectSpineResponse:
 
 
 @router.post("/set-spine", response_model=SelectSpineResponse)
+@_serialized
 def set_spine(req: SetSpineRequest) -> SelectSpineResponse:
     try:
         _apply_conflict_edit_row(req.lineage_row)
@@ -2836,6 +2862,7 @@ def set_spine(req: SetSpineRequest) -> SelectSpineResponse:
 
 
 @router.post("/clear-tp", response_model=SelectSpineResponse)
+@_serialized
 def clear_tp(req: ClearTpRequest) -> SelectSpineResponse:
     try:
         _apply_conflict_edit_row(req.lineage_row)
@@ -2873,6 +2900,7 @@ def clear_tp(req: ClearTpRequest) -> SelectSpineResponse:
 
 
 @router.post("/clear-all-tps", response_model=SelectSpineResponse)
+@_serialized
 def clear_all_tps(req: ClearAllTpsRequest) -> SelectSpineResponse:
     """Clear spine match and fate on every timepoint for the active lineage (no fate labels)."""
     try:
@@ -2927,6 +2955,7 @@ def get_review_mode() -> dict:
 
 
 @router.post("/review-mode", response_model=SelectSpineResponse)
+@_serialized
 def set_review_mode(req: ReviewModeRequest) -> SelectSpineResponse:
     mode = str(req.mode or "").strip().lower()
     if mode not in (REVIEW_MODE_LINEAGE, REVIEW_MODE_TIMEPOINT):
@@ -2944,6 +2973,7 @@ def set_review_mode(req: ReviewModeRequest) -> SelectSpineResponse:
 
 
 @router.post("/set-fate", response_model=SelectSpineResponse)
+@_serialized
 def set_fate(req: SetFateRequest) -> SelectSpineResponse:
     try:
         _apply_conflict_edit_row(req.lineage_row)
@@ -3024,6 +3054,7 @@ def set_fate(req: SetFateRequest) -> SelectSpineResponse:
 
 
 @router.post("/set-fate-all-tps", response_model=SelectSpineResponse)
+@_serialized
 def set_fate_all_tps(req: SetFateAllRequest) -> SelectSpineResponse:
     """Removed (rules review 29b): IGNORE is a Timepoint-mode tag on one detection."""
     raise HTTPException(
@@ -3033,6 +3064,7 @@ def set_fate_all_tps(req: SetFateAllRequest) -> SelectSpineResponse:
 
 
 @router.post("/tag-false-positive", response_model=SelectSpineResponse)
+@_serialized
 def tag_false_positive(req: TagFalsePositiveRequest) -> SelectSpineResponse:
     """Removed (rules review 29): use Timepoint mode (S) + A / I on the detection."""
     raise HTTPException(
@@ -3082,6 +3114,7 @@ def tag_false_positive(req: TagFalsePositiveRequest) -> SelectSpineResponse:
 
 
 @router.post("/undo-positions", response_model=SelectSpineResponse)
+@_serialized
 def undo_positions(req: RestorePositionsRequest) -> SelectSpineResponse:
     """Restore the previous in-session positions snapshot for the active spine."""
     try:
@@ -3220,6 +3253,7 @@ def _complete_review_save(
 
 
 @router.post("/confirm-lineage")
+@_serialized
 def confirm_lineage() -> dict:
     try:
         if not _STATE.active_t1_spine_id:
@@ -3324,6 +3358,7 @@ def _undo_timepoint_fate(respan: Path, stash: dict) -> dict:
 
 
 @router.post("/commit-timepoint-fate")
+@_serialized
 def commit_timepoint_fate(req: CommitTimepointFateRequest) -> dict:
     """Timepoint mode: save a staged artifact/ignore for ONE spine at ONE timepoint.
 
@@ -3424,6 +3459,7 @@ def _lift_qc_tags(respan: Path, per_tp: Dict[str, dict]) -> List[dict]:
 
 
 @router.post("/undo-last-decision", response_model=UndoLastDecisionResponse)
+@_serialized
 def undo_last_decision() -> UndoLastDecisionResponse:
     """Reverse the single most recent confirm-lineage save: restores the
     lineage's exact prior state (or removes it if it was a brand-new
@@ -3482,6 +3518,7 @@ def undo_last_decision() -> UndoLastDecisionResponse:
 
 
 @router.post("/save-conflict-edits")
+@_serialized
 def save_conflict_edits(req: SaveConflictEditsRequest) -> dict:
     """Persist edits to lineage A and/or B without resolving the duplicate."""
     try:
@@ -3526,6 +3563,7 @@ def save_conflict_edits(req: SaveConflictEditsRequest) -> dict:
 
 
 @router.post("/resolve-conflict")
+@_serialized
 def resolve_conflict(req: ResolveConflictRequest) -> dict:
     try:
         if not _is_duplicate_phase():
@@ -3624,6 +3662,7 @@ def resolve_conflict(req: ResolveConflictRequest) -> dict:
 
 
 @router.post("/conflict-focus")
+@_serialized
 def conflict_focus(req: ConflictFocusRequest) -> dict:
     r = str(req.row or "a").strip().lower()
     _STATE.conflict_focus_row = "b" if r.startswith("b") else "a"
@@ -3636,6 +3675,7 @@ def list_oof_segments() -> dict:
 
 
 @router.post("/oof-segment")
+@_serialized
 def upsert_oof_segment(req: OofSegmentRequest) -> dict:
     try:
         respan = _respan_path()
@@ -3711,6 +3751,7 @@ def upsert_oof_segment(req: OofSegmentRequest) -> dict:
 
 
 @router.post("/oof-segment-tp")
+@_serialized
 def update_oof_tp(req: OofTpBoundsRequest) -> dict:
     try:
         respan = _respan_path()

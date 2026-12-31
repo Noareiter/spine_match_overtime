@@ -60,6 +60,23 @@ class TestCatalogStableIds(unittest.TestCase):
         self.assertEqual(second.global_id("pre", "1"), "S_00001")
         self.assertEqual(second.global_id("pre", "2"), "S_00004")
 
+    def test_missing_timepoint_keeps_its_rows(self):
+        self._ensure()
+        self.mid.unlink()
+        self._ensure(rebuild=True)
+        self.assertEqual(cat.load_catalog(self._root, 1).global_id("mid", "1"), "S_00003")
+
+    def test_csv_of_another_fov_is_refused(self):
+        self._ensure()
+        before = cat.catalog_path(self._root, 1).read_bytes()
+        other = self._root / "fov5_detected_spines.csv"
+        other.write_text(HEAD + "1,50,50,1,1\n")
+        with self.assertRaises(ValueError):
+            cat.ensure_catalog(
+                self._root, 1, animal_id="T", timepoint_names=["pre"], csv_by_tp={"pre": other},
+            )
+        self.assertEqual(cat.catalog_path(self._root, 1).read_bytes(), before)
+
 
 if __name__ == "__main__":
     unittest.main()
